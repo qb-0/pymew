@@ -1,4 +1,4 @@
-version       = "0.3.3"
+version       = "0.3.4"
 author        = "pymew"
 description   = "A cross-platform Python memory manipulation and overlay library designed to simplify the development of external game cheats"
 license       = "MIT"
