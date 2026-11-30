@@ -32,6 +32,16 @@ type
     taCenter
     taRight
 
+  Anchor = enum
+    aTopLeft
+    aTop
+    aTopRight
+    aLeft
+    aRight
+    aBottomLeft
+    aBottom
+    aBottomRight
+
 var
   drawReady* = false
   fontClass*: PyObject
@@ -72,6 +82,9 @@ proc darkened(c: int): int =
 
 proc outlineActive(on: bool, thick: float32, color: int): bool =
   on and thick > 0 and alphaOf(color) > 0
+
+proc col(c: int): rl.Color {.inline.} =
+  rl.getColor(uint32(c))
 
 proc param(args, kwargs: PPyObject, i: int, name: string): PyObject =
   result = argAt(args, i)
@@ -213,29 +226,17 @@ proc addItem(inst, item: PyObject): PPyObject =
   listAppend(getAttr(inst, "_items"), item)
   newPyNone()
 
-proc itemFloat(item: PyObject, name: string): float =
+proc itemOf[T](item: PyObject, name: string, default: T): T =
   let v = slot(item, name)
   if v.isNil:
-    return 0.0
-  v.to(float)
+    default
+  else:
+    v.to(T)
 
-proc itemInt(item: PyObject, name: string): int =
-  let v = slot(item, name)
-  if v.isNil:
-    return 0
-  v.to(int)
-
-proc itemStr(item: PyObject, name: string): string =
-  let v = slot(item, name)
-  if v.isNil:
-    return ""
-  v.to(string)
-
-proc itemBool(item: PyObject, name: string): bool =
-  let v = slot(item, name)
-  if v.isNil:
-    return false
-  v.to(bool)
+proc itemFloat(item: PyObject, name: string): float = itemOf(item, name, 0.0)
+proc itemInt(item: PyObject, name: string): int = itemOf(item, name, 0)
+proc itemStr(item: PyObject, name: string): string = itemOf(item, name, "")
+proc itemBool(item: PyObject, name: string): bool = itemOf(item, name, false)
 
 proc slotFont(item: PyObject): PyObject =
   slot(item, "font")
@@ -249,8 +250,20 @@ proc resolveOutline(custom: PyObject, color: int): int =
   else:
     custom.to(int)
 
-proc derivedOutline(item: PyObject, color: int): int =
-  resolveOutline(slotOutlineColor(item), color)
+type Outline = object
+  isOutline: bool
+  width: float32
+  color: int
+  oc: rl.Color
+
+proc outlineOf(on: bool, thick: float, color: int): Outline =
+  result.width = max(thick, 0.0).float32
+  result.color = color
+  result.isOutline = outlineActive(on, result.width, color)
+  result.oc = col(color)
+
+proc outlineOf(on: bool, thick: float, custom: PyObject, base: int): Outline =
+  outlineOf(on, thick, resolveOutline(custom, base))
 
 proc barAlpha(color: int): float =
   float(alphaOf(color)) / 255.0
@@ -321,7 +334,7 @@ proc drawTextLine(
     rl.Vector2(x: textOrigin(x, width, align), y: y),
     size,
     spacing,
-    rl.getColor(uint32(color))
+    col(color)
   )
 
 proc drawOutlinedTextLine(
@@ -338,7 +351,7 @@ proc drawOutlinedTextLine(
     let
       width = textSize(p, text, size, spacing).x
       x0 = textOrigin(x, width, align)
-      c = rl.getColor(uint32(outlineColor))
+      c = col(outlineColor)
     for i in 0 ..< TextOutlineSteps:
       let angle = TwoPi * float32(i) / float32(TextOutlineSteps)
       rl.drawText(
@@ -741,23 +754,16 @@ proc strokeSector(
     for p in [center, arc[0], arc[^1]]:
       strokeDot(p, width, c)
 
-proc anchorPoint(kind: string, r: rl.Rectangle): rl.Vector2 =
-  let
-    left = r.x
-    right = r.x + r.width
-    top = r.y
-    bottom = r.y + r.height
-    midX = r.x + r.width / 2
-    midY = r.y + r.height / 2
+proc parseAnchor(kind: string): Anchor =
   case normalizeName(kind)
-  of "topleft": rl.Vector2(x: left, y: top)
-  of "top": rl.Vector2(x: midX, y: top)
-  of "topright": rl.Vector2(x: right, y: top)
-  of "left": rl.Vector2(x: left, y: midY)
-  of "right": rl.Vector2(x: right, y: midY)
-  of "bottomleft": rl.Vector2(x: left, y: bottom)
-  of "bottom", "": rl.Vector2(x: midX, y: bottom)
-  of "bottomright": rl.Vector2(x: right, y: bottom)
+  of "topleft": aTopLeft
+  of "top": aTop
+  of "topright": aTopRight
+  of "left": aLeft
+  of "right": aRight
+  of "bottomleft": aBottomLeft
+  of "bottom", "": aBottom
+  of "bottomright": aBottomRight
   else:
     raise newException(
       PmValueError,
@@ -765,50 +771,38 @@ proc anchorPoint(kind: string, r: rl.Rectangle): rl.Vector2 =
         "bottom-left, bottom or bottom-right"
     )
 
-proc textAnchorOrigin(anchor: string, r: rl.Rectangle, width, height, gap: float32): rl.Vector2 =
+proc anchorPoint(kind: string, r: rl.Rectangle): rl.Vector2 =
   let
-    key = normalizeName(anchor)
+    a = parseAnchor(kind)
     left = r.x
     right = r.x + r.width
     top = r.y
     bottom = r.y + r.height
     midX = r.x + r.width / 2
     midY = r.y + r.height / 2
-  var
-    x = midX - width / 2
-    y = top - gap - height
-  case key
-  of "topleft":
-    x = left
-    y = top - gap - height
-  of "top":
-    x = midX - width / 2
-    y = top - gap - height
-  of "topright":
-    x = right - width
-    y = top - gap - height
-  of "left":
-    x = left - gap - width
-    y = midY - height / 2
-  of "right":
-    x = right + gap
-    y = midY - height / 2
-  of "bottomleft":
-    x = left
-    y = bottom + gap
-  of "bottom", "":
-    x = midX - width / 2
-    y = bottom + gap
-  of "bottomright":
-    x = right - width
-    y = bottom + gap
-  else:
-    raise newException(
-      PmValueError,
-      "unknown anchor '" & anchor & "'; use top-left, top, top-right, left, right, " &
-        "bottom-left, bottom or bottom-right"
-    )
-  rl.Vector2(x: x, y: y)
+  case a
+  of aTopLeft: rl.Vector2(x: left, y: top)
+  of aTop: rl.Vector2(x: midX, y: top)
+  of aTopRight: rl.Vector2(x: right, y: top)
+  of aLeft: rl.Vector2(x: left, y: midY)
+  of aRight: rl.Vector2(x: right, y: midY)
+  of aBottomLeft: rl.Vector2(x: left, y: bottom)
+  of aBottom: rl.Vector2(x: midX, y: bottom)
+  of aBottomRight: rl.Vector2(x: right, y: bottom)
+
+proc textAnchorOrigin(anchor: string, r: rl.Rectangle, width, height, gap: float32): rl.Vector2 =
+  let
+    a = parseAnchor(anchor)
+    p = anchorPoint(anchor, r)
+  case a
+  of aTopLeft: rl.Vector2(x: p.x, y: p.y - gap - height)
+  of aTop: rl.Vector2(x: p.x - width / 2, y: p.y - gap - height)
+  of aTopRight: rl.Vector2(x: p.x - width, y: p.y - gap - height)
+  of aLeft: rl.Vector2(x: p.x - gap - width, y: p.y - height / 2)
+  of aRight: rl.Vector2(x: p.x + gap, y: p.y - height / 2)
+  of aBottomLeft: rl.Vector2(x: p.x, y: p.y + gap)
+  of aBottom: rl.Vector2(x: p.x - width / 2, y: p.y + gap)
+  of aBottomRight: rl.Vector2(x: p.x - width, y: p.y + gap)
 
 proc anchorAlign(anchor: string): TextAlign =
   case normalizeName(anchor)
@@ -1071,9 +1065,12 @@ proc fontTextImpl(self, args, kwargs: PPyObject): PPyObject {.cdecl.} =
       color = methodColor(args, kwargs, 5, "color", DefaultColor)
       align = parseAlign(methodStr(args, kwargs, 6, "align", "left"))
       spacing = max(methodFloat(args, kwargs, 7, "spacing", 1.0), 0.0).float32
-      outlineColor = resolveOutline(methodOptional(args, kwargs, 9, "outline_color"), color)
-      border = max(methodFloat(args, kwargs, 10, "outline_thick", 1.0), 0.0).float32
-      outlineOn = outlineActive(methodBool(args, kwargs, 8, "outline", false), border, outlineColor)
+      o = outlineOf(
+        methodBool(args, kwargs, 8, "outline", false),
+        methodFloat(args, kwargs, 10, "outline_thick", 1.0),
+        methodOptional(args, kwargs, 9, "outline_color"),
+        color
+      )
     drawOutlinedText(
       data,
       text,
@@ -1082,9 +1079,9 @@ proc fontTextImpl(self, args, kwargs: PPyObject): PPyObject {.cdecl.} =
       size,
       spacing,
       color,
-      outlineColor,
-      border,
-      outlineOn,
+      o.color,
+      o.width,
+      o.isOutline,
       align
     )
     newPyNone()
@@ -1197,8 +1194,6 @@ proc drawBarItem(item: PyObject, r: rl.Rectangle) =
     length = clamp(itemFloat(item, "length"), 0.0, 1.0).float32
     align = normalizeName(itemStr(item, "align"))
     reverse = itemBool(item, "reverse")
-    outlineOn = itemBool(item, "outline")
-    outlineThick = itemFloat(item, "outline_thick").float32
     index = itemInt(item, "index")
     offset = gap + float32(index) * (thick + gap)
   var
@@ -1233,10 +1228,12 @@ proc drawBarItem(item: PyObject, r: rl.Rectangle) =
     )
   if alphaOf(color) == 0:
     return
-  let outlineColor = barOutline(item, color)
-  if outlineOn and outlineThick > 0 and alphaOf(outlineColor) > 0:
-    rectBorder(bar, outlineThick, 0.0, 0, 0.0, rl.getColor(uint32(outlineColor)))
-  rl.drawRectangle(bar, rl.getColor(uint32(withAlpha(0x000000FF, barAlpha(color) * 0.35))))
+  let o = outlineOf(
+    itemBool(item, "outline"), itemFloat(item, "outline_thick"), barOutline(item, color)
+  )
+  if o.isOutline:
+    rectBorder(bar, o.width, 0.0, 0, 0.0, o.oc)
+  rl.drawRectangle(bar, col(withAlpha(0x000000FF, barAlpha(color) * 0.35)))
   if value <= 0:
     return
   let
@@ -1253,7 +1250,7 @@ proc drawBarItem(item: PyObject, r: rl.Rectangle) =
     if size > 0:
       rl.drawRectangle(
         barPart(bar, cursor, size, horizontal, fromEnd),
-        rl.getColor(uint32(partColor))
+        col(partColor)
       )
       cursor += (if fromEnd: -size else: size)
 
@@ -1286,11 +1283,14 @@ proc drawTextItem(item: PyObject, r: rl.Rectangle) =
     gap = itemFloat(item, "gap").float32
     nudgeX = itemFloat(item, "nudge_x").float32
     nudgeY = itemFloat(item, "nudge_y").float32
-    outlineOn = itemBool(item, "outline")
-    outlineThick = itemFloat(item, "outline_thick").float32
+    o = outlineOf(
+      itemBool(item, "outline"),
+      itemFloat(item, "outline_thick"),
+      slotOutlineColor(item),
+      color
+    )
     font = slotFont(item)
     p = fontData(if isNone(font): currentFont else: font)
-    outlineColor = derivedOutline(item, color)
     anchor = itemStr(item, "anchor")
     align = anchorAlign(anchor)
     measured = textSize(p, text, size, 1.0)
@@ -1307,9 +1307,9 @@ proc drawTextItem(item: PyObject, r: rl.Rectangle) =
     size,
     1.0,
     color,
-    outlineColor,
-    outlineThick,
-    outlineOn,
+    o.color,
+    o.width,
+    o.isOutline,
     align
   )
 
@@ -1333,14 +1333,19 @@ proc drawSnaplineItem(item: PyObject, r: rl.Rectangle) =
           "unknown snapline source '" & itemStr(item, "source") &
             "'; use bottom, center or top"
         )
-    outlineColor = derivedOutline(item, color)
+    o = outlineOf(
+      itemBool(item, "outline"),
+      itemFloat(item, "outline_thick"),
+      slotOutlineColor(item),
+      color
+    )
     (dash, gap) = dashPattern(style, thick, itemFloat(item, "spacing").float32)
-  if outlineOn and outlineThick > 0 and alphaOf(outlineColor) > 0:
+  if o.isOutline:
     drawStyledLine(
-      start, target, style, thick + 2 * outlineThick, rl.getColor(uint32(outlineColor)), dash, gap
+      start, target, style, thick + 2 * o.width, o.oc, dash, gap
     )
   if alphaOf(color) > 0:
-    drawStyledLine(start, target, style, thick, rl.getColor(uint32(color)), dash, gap)
+    drawStyledLine(start, target, style, thick, col(color), dash, gap)
 
 proc drawBox(inst: PyObject) =
   let
@@ -1349,21 +1354,24 @@ proc drawBox(inst: PyObject) =
     style = parseStyle(itemStr(inst, "style"))
     fill = clampFactor(itemFloat(inst, "fill"))
     thick = max(itemFloat(inst, "thick"), 0.1).float32
-    outlineOn = itemBool(inst, "outline")
-    outlineThick = max(itemFloat(inst, "outline_thick"), 0.0).float32
-    outlineColor = derivedOutline(inst, color)
+    o = outlineOf(
+      itemBool(inst, "outline"),
+      itemFloat(inst, "outline_thick"),
+      slotOutlineColor(inst),
+      color
+    )
   if style == bsFilled:
-    if outlineActive(outlineOn, outlineThick, outlineColor):
-      rectBorder(r, outlineThick, 0.0, 0, 0.0, rl.getColor(uint32(outlineColor)))
+    if o.isOutline:
+      rectBorder(r, o.width, 0.0, 0, 0.0, o.oc)
     if alphaOf(color) > 0:
-      rl.drawRectangle(r, rl.getColor(uint32(color)))
+      rl.drawRectangle(r, col(color))
   else:
     if fill > 0 and alphaOf(color) > 0:
-      rl.drawRectangle(r, rl.getColor(uint32(withAlpha(color, fill))))
-    if outlineActive(outlineOn, outlineThick, outlineColor):
-      strokeBoxHalo(r, style, thick, outlineThick, rl.getColor(uint32(outlineColor)))
+      rl.drawRectangle(r, col(withAlpha(color, fill)))
+    if o.isOutline:
+      strokeBoxHalo(r, style, thick, o.width, o.oc)
     if alphaOf(color) > 0:
-      strokeBox(r, style, thick, rl.getColor(uint32(color)))
+      strokeBox(r, style, thick, col(color))
   let items = tryGetAttr(inst, "_items")
   if items.isNil:
     return
@@ -1604,7 +1612,7 @@ proc ensureDrawTypes*() =
 proc drawPoint*(x, y: float, color: int = DefaultColor): PPyObject {.exportpy: "draw_point".} =
   pyWrap:
     checkOverlay("draw_point")
-    rl.drawPixel(int32(math.round(x)), int32(math.round(y)), rl.getColor(uint32(color)))
+    rl.drawPixel(int32(math.round(x)), int32(math.round(y)), col(color))
 
 proc drawLine*(
   x1, y1, x2, y2: float,
@@ -1619,12 +1627,11 @@ proc drawLine*(
     let
       a = rl.Vector2(x: x1.float32, y: y1.float32)
       b = rl.Vector2(x: x2.float32, y: y2.float32)
-      c = rl.getColor(uint32(color))
+      c = col(color)
       width = max(thick, 0.1).float32
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, color)
-    if outlineActive(outline, border, outlineColor):
-      strokePathHalo(@[a, b], width, border, rl.getColor(uint32(outlineColor)))
+      o = outlineOf(outline, outline_thick, outline_color, color)
+    if o.isOutline:
+      strokePathHalo(@[a, b], width, o.width, o.oc)
     strokeLine(a, b, width, c)
 
 proc drawPolyline*(
@@ -1639,12 +1646,11 @@ proc drawPolyline*(
     checkOverlay("draw_polyline")
     let
       pts = pointsOf(points)
-      c = rl.getColor(uint32(color))
+      c = col(color)
       width = max(thick, 0.1).float32
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, color)
-    if outlineActive(outline, border, outlineColor):
-      strokePathHalo(pts, width, border, rl.getColor(uint32(outlineColor)))
+      o = outlineOf(outline, outline_thick, outline_color, color)
+    if o.isOutline:
+      strokePathHalo(pts, width, o.width, o.oc)
     strokePath(pts, width, c, joins = true)
 
 proc drawRect*(
@@ -1663,21 +1669,20 @@ proc drawRect*(
     checkOverlay("draw_rect")
     let
       r = rl.Rectangle(x: x.float32, y: y.float32, width: w.float32, height: h.float32)
-      c = rl.getColor(uint32(color))
+      c = col(color)
       width = max(thick, 0.1).float32
       roundness = max(`round`, 0.0).float32
       count = if segments > 0: int32(segments) else: int32(DefaultSegments)
       angle = rotation.float32
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, color)
+      o = outlineOf(outline, outline_thick, outline_color, color)
     if fill:
-      if outlineActive(outline, border, outlineColor):
-        rectBorder(r, border, roundness, count, angle, rl.getColor(uint32(outlineColor)))
+      if o.isOutline:
+        rectBorder(r, o.width, roundness, count, angle, o.oc)
       fillRectShape(r, roundness, count, angle, c)
     else:
-      if outlineActive(outline, border, outlineColor):
+      if o.isOutline:
         rectHalo(
-          r, width, border, roundness, count, angle, rl.getColor(uint32(outlineColor))
+          r, width, o.width, roundness, count, angle, o.oc
         )
       strokeRectShape(r, width, roundness, count, angle, c)
 
@@ -1697,12 +1702,11 @@ proc drawRectGradient*(
       iy = int32(math.round(y))
       iw = int32(math.round(w))
       ih = int32(math.round(h))
-      first = rl.getColor(uint32(top))
-      second = rl.getColor(uint32(bottom))
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, top)
-    if outlineActive(outline, border, outlineColor):
-      rectBorder(r, border, 0.0, 0, 0.0, rl.getColor(uint32(outlineColor)))
+      first = col(top)
+      second = col(bottom)
+      o = outlineOf(outline, outline_thick, outline_color, top)
+    if o.isOutline:
+      rectBorder(r, o.width, 0.0, 0, 0.0, o.oc)
     if horizontal:
       rl.drawRectangleGradientH(ix, iy, iw, ih, first, second)
     else:
@@ -1722,27 +1726,24 @@ proc drawCircle*(
     let
       center = rl.Vector2(x: cx.float32, y: cy.float32)
       radius = max(r, 0.1).float32
-      c = rl.getColor(uint32(color))
+      c = col(color)
       width = max(thick, 0.1).float32
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, color)
-      hasOutline = outlineActive(outline, border, outlineColor)
-      oc = rl.getColor(uint32(outlineColor))
+      o = outlineOf(outline, outline_thick, outline_color, color)
     if fill:
-      if hasOutline:
-        rl.drawRing(center, radius, radius + border, 0.0, 360.0, 0, oc)
+      if o.isOutline:
+        rl.drawRing(center, radius, radius + o.width, 0.0, 360.0, 0, o.oc)
       rl.drawCircle(center, radius, c)
     else:
-      if hasOutline:
+      if o.isOutline:
         let half = width / 2
         rl.drawRing(
           center,
-          max(radius - half - border, 0.0),
-          radius + half + border,
+          max(radius - half - o.width, 0.0),
+          radius + half + o.width,
           0.0,
           360.0,
           0,
-          oc
+          o.oc
         )
       if width <= 1.0:
         rl.drawCircleLines(center, radius, c)
@@ -1771,21 +1772,18 @@ proc drawSector*(
     let
       center = rl.Vector2(x: cx.float32, y: cy.float32)
       radius = max(r, 0.1).float32
-      c = rl.getColor(uint32(color))
+      c = col(color)
       count = int32(max(segments, 0))
       startA = start.float32
       endA = `end`.float32
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, color)
-      hasOutline = outlineActive(outline, border, outlineColor)
-      oc = rl.getColor(uint32(outlineColor))
+      o = outlineOf(outline, outline_thick, outline_color, color)
     if fill:
-      if hasOutline:
-        strokeSector(center, radius, startA, endA, 2 * border, count, oc)
+      if o.isOutline:
+        strokeSector(center, radius, startA, endA, 2 * o.width, count, o.oc)
       rl.drawCircleSector(center, radius, startA, endA, count, c)
     else:
-      if hasOutline:
-        strokeSector(center, radius, startA, endA, 1.0 + 2 * border, count, oc)
+      if o.isOutline:
+        strokeSector(center, radius, startA, endA, 1.0 + 2 * o.width, count, o.oc)
       rl.drawCircleSectorLines(center, radius, startA, endA, count, c)
 
 proc drawRing*(
@@ -1805,69 +1803,66 @@ proc drawRing*(
       center = rl.Vector2(x: cx.float32, y: cy.float32)
       inner = max(rInner, 0.0).float32
       outer = max(rOuter, 0.0).float32
-      c = rl.getColor(uint32(color))
+      c = col(color)
       count = int32(max(segments, 0))
       startA = start.float32
       endA = `end`.float32
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, color)
-      hasOutline = outlineActive(outline, border, outlineColor)
-      oc = rl.getColor(uint32(outlineColor))
+      o = outlineOf(outline, outline_thick, outline_color, color)
       partial = endA != startA and abs(endA - startA) < 360.0
     if fill:
-      if hasOutline:
-        rl.drawRing(center, outer, outer + border, startA, endA, count, oc)
+      if o.isOutline:
+        rl.drawRing(center, outer, outer + o.width, startA, endA, count, o.oc)
         if inner > 0:
           rl.drawRing(
-            center, max(inner - border, 0.0), inner, startA, endA, count, oc
+            center, max(inner - o.width, 0.0), inner, startA, endA, count, o.oc
           )
         if partial:
           strokeRadial(
             center,
-            max(inner - border, 0.0),
-            outer + border,
+            max(inner - o.width, 0.0),
+            outer + o.width,
             startA,
-            2 * border,
-            oc
+            2 * o.width,
+            o.oc
           )
           strokeRadial(
             center,
-            max(inner - border, 0.0),
-            outer + border,
+            max(inner - o.width, 0.0),
+            outer + o.width,
             endA,
-            2 * border,
-            oc
+            2 * o.width,
+            o.oc
           )
       rl.drawRing(center, inner, outer, startA, endA, count, c)
     else:
-      if hasOutline:
+      if o.isOutline:
         const half = 0.5'f32
         if inner > 0:
           rl.drawRing(
             center,
-            max(inner - half - border, 0.0),
-            inner + half + border,
+            max(inner - half - o.width, 0.0),
+            inner + half + o.width,
             startA,
             endA,
             count,
-            oc
+            o.oc
           )
         rl.drawRing(
           center,
-          max(outer - half - border, 0.0),
-          outer + half + border,
+          max(outer - half - o.width, 0.0),
+          outer + half + o.width,
           startA,
           endA,
           count,
-          oc
+          o.oc
         )
         if partial:
           let
-            low = max(inner - half - border, 0.0)
-            high = outer + half + border
-            radial = 1.0 + 2.0 * border
-          strokeRadial(center, low, high, startA, radial, oc)
-          strokeRadial(center, low, high, endA, radial, oc)
+            low = max(inner - half - o.width, 0.0)
+            high = outer + half + o.width
+            radial = 1.0 + 2.0 * o.width
+          strokeRadial(center, low, high, startA, radial, o.oc)
+          strokeRadial(center, low, high, endA, radial, o.oc)
       rl.drawRingLines(center, inner, outer, startA, endA, count, c)
 
 proc drawEllipse*(
@@ -1885,19 +1880,16 @@ proc drawEllipse*(
       center = rl.Vector2(x: cx.float32, y: cy.float32)
       radiusH = max(rx, 0.1).float32
       radiusV = max(ry, 0.1).float32
-      c = rl.getColor(uint32(color))
+      c = col(color)
       width = max(thick, 0.1).float32
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, color)
-      hasOutline = outlineActive(outline, border, outlineColor)
-      oc = rl.getColor(uint32(outlineColor))
+      o = outlineOf(outline, outline_thick, outline_color, color)
     if fill:
-      if hasOutline:
-        strokeEllipse(center, radiusH, radiusV, 2 * border, oc)
+      if o.isOutline:
+        strokeEllipse(center, radiusH, radiusV, 2 * o.width, o.oc)
       rl.drawEllipse(center, radiusH, radiusV, c)
     else:
-      if hasOutline:
-        strokeEllipse(center, radiusH, radiusV, width + 2 * border, oc)
+      if o.isOutline:
+        strokeEllipse(center, radiusH, radiusV, width + 2 * o.width, o.oc)
       if width <= 1.0:
         rl.drawEllipseLines(center, radiusH, radiusV, c)
       else:
@@ -1918,20 +1910,17 @@ proc drawTriangle*(
       a = rl.Vector2(x: x1.float32, y: y1.float32)
       b = rl.Vector2(x: x2.float32, y: y2.float32)
       d = rl.Vector2(x: x3.float32, y: y3.float32)
-      c = rl.getColor(uint32(color))
+      c = col(color)
       width = max(thick, 0.1).float32
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, color)
-      hasOutline = outlineActive(outline, border, outlineColor)
-      oc = rl.getColor(uint32(outlineColor))
+      o = outlineOf(outline, outline_thick, outline_color, color)
       corners = @[a, b, d]
     if fill:
-      if hasOutline:
-        strokePath(corners, 2 * border, oc, true, joins = true)
+      if o.isOutline:
+        strokePath(corners, 2 * o.width, o.oc, true, joins = true)
       rl.drawTriangle(a, b, d, c)
     else:
-      if hasOutline:
-        strokePath(corners, width + 2 * border, oc, true, joins = true)
+      if o.isOutline:
+        strokePath(corners, width + 2 * o.width, o.oc, true, joins = true)
       if width <= 1.0:
         rl.drawTriangleLines(a, b, d, c)
       else:
@@ -1955,21 +1944,18 @@ proc drawPoly*(
       center = rl.Vector2(x: cx.float32, y: cy.float32)
       count = int32(max(sides, 3))
       size = max(radius, 0.1).float32
-      c = rl.getColor(uint32(color))
+      c = col(color)
       width = max(thick, 0.1).float32
       angle = rotation.float32
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, color)
-      hasOutline = outlineActive(outline, border, outlineColor)
-      oc = rl.getColor(uint32(outlineColor))
+      o = outlineOf(outline, outline_thick, outline_color, color)
       points = polygonPoints(center, count, size, angle)
     if fill:
-      if hasOutline:
-        strokePath(points, 2 * border, oc, true, joins = true)
+      if o.isOutline:
+        strokePath(points, 2 * o.width, o.oc, true, joins = true)
       rl.drawPoly(center, count, size, angle, c)
     else:
-      if hasOutline:
-        strokePath(points, width + 2 * border, oc, true, joins = true)
+      if o.isOutline:
+        strokePath(points, width + 2 * o.width, o.oc, true, joins = true)
       if width <= 1.0:
         rl.drawPolyLines(center, count, size, angle, width, c)
       else:
@@ -1990,8 +1976,7 @@ proc drawText*(
       p = fontData(currentFont)
       fontSize = max(size, 1.0).float32
       body = textLines(text)
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, color)
+      o = outlineOf(outline, outline_thick, outline_color, color)
     drawOutlinedText(
       p,
       body,
@@ -2000,9 +1985,9 @@ proc drawText*(
       fontSize,
       1.0,
       color,
-      outlineColor,
-      border,
-      outlineActive(outline, border, outlineColor),
+      o.color,
+      o.width,
+      o.isOutline,
       parseAlign(align)
     )
 
@@ -2023,8 +2008,7 @@ proc drawTextEx*(
       p = fontData(font)
       fontSize = max(size, 1.0).float32
       body = textLines(text)
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, color)
+      o = outlineOf(outline, outline_thick, outline_color, color)
     drawOutlinedText(
       p,
       body,
@@ -2033,9 +2017,9 @@ proc drawTextEx*(
       fontSize,
       max(spacing, 0.0).float32,
       color,
-      outlineColor,
-      border,
-      outlineActive(outline, border, outlineColor),
+      o.color,
+      o.width,
+      o.isOutline,
       parseAlign(align)
     )
 
@@ -2099,8 +2083,7 @@ proc drawFps*(
     let
       p = if isNone(font): fontData(currentFont) else: fontData(font)
       label = $int(rl.getFPS())
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, color)
+      o = outlineOf(outline, outline_thick, outline_color, color)
     drawOutlinedText(
       p,
       label,
@@ -2109,9 +2092,9 @@ proc drawFps*(
       20.0,
       1.0,
       color,
-      outlineColor,
-      border,
-      outlineActive(outline, border, outlineColor),
+      o.color,
+      o.width,
+      o.isOutline,
       taLeft
     )
 
@@ -2144,9 +2127,8 @@ proc drawTexture*(
       blended = withAlpha(tint, opacity)
       scaleFactor = max(scale, 0.0).float32
       angle = rotation.float32
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, tint)
-    if outlineActive(outline, border, outlineColor):
+      o = outlineOf(outline, outline_thick, outline_color, tint)
+    if o.isOutline:
       let
         origin = rl.Vector2(x: x.float32, y: y.float32)
         bounds = rl.Rectangle(
@@ -2155,21 +2137,16 @@ proc drawTexture*(
           width: float32(p[].width) * scaleFactor,
           height: float32(p[].height) * scaleFactor
         )
-        corners = rotatedCorners(expanded(bounds, border / 2), angle, origin)
+        corners = rotatedCorners(expanded(bounds, o.width / 2), angle, origin)
       for i in 0 ..< 4:
-        rl.drawLine(
-          corners[i],
-          corners[(i + 1) mod 4],
-          border,
-          rl.getColor(uint32(outlineColor))
-        )
+        rl.drawLine(corners[i], corners[(i + 1) mod 4], o.width, o.oc)
     if alphaOf(blended) > 0:
       rl.drawTexture(
         p[],
         rl.Vector2(x: x.float32, y: y.float32),
         angle,
         scaleFactor,
-        rl.getColor(uint32(blended))
+        col(blended)
       )
 
 proc drawTextureRect*(
@@ -2189,12 +2166,11 @@ proc drawTextureRect*(
       src = rectOf(source)
       dst = rectOf(dest)
       blended = withAlpha(tint, opacity)
-      border = max(outline_thick, 0.0).float32
-      outlineColor = resolveOutline(outline_color, tint)
-    if outlineActive(outline, border, outlineColor):
-      rectBorder(dst, border, 0.0, 0, 0.0, rl.getColor(uint32(outlineColor)))
+      o = outlineOf(outline, outline_thick, outline_color, tint)
+    if o.isOutline:
+      rectBorder(dst, o.width, 0.0, 0, 0.0, o.oc)
     if alphaOf(blended) > 0:
-      rl.drawTexture(p[], src, dst, rl.Vector2(x: 0.0, y: 0.0), 0.0, rl.getColor(uint32(blended)))
+      rl.drawTexture(p[], src, dst, rl.Vector2(x: 0.0, y: 0.0), 0.0, col(blended))
 
 proc drawLoadFont*(
   path: string,
