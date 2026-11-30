@@ -154,7 +154,7 @@ ov.clickthrough(True)                                               # -> None
 ov.topmost(True)                                                    # -> None
 ov.interact(True)                                                   # -> None
 ov.active()                                                         # -> bool
-ov.hide(True)                                                       # -> None
+ov.hide(enabled=True)                                               # -> None
 ov.fps()                                                            # -> int
 ov.set_fps(fps)                                                     # -> None
 ov.screenshot(path)                                                 # -> None
