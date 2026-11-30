@@ -56,6 +56,12 @@ proc comp(self: PyObject, i: int): float =
   getAttr(self, compNames[i].cstring).to(float)
 
 proc vecDimOf(v: PyObject): int =
+  let t = cast[pointer](cast[ptr PyObjectObj](rawPy(v)).ob_type)
+  if vecClassesReady:
+    if t == cast[pointer](rawPy(vec2ClassObj)):
+      return 2
+    if t == cast[pointer](rawPy(vec3ClassObj)):
+      return 3
   getAttr(getAttr(v, "__class__"), "_dim").to(int)
 
 proc makeVecLike(a: PyObject, vals: openArray[float]): PyObject =
@@ -74,45 +80,56 @@ proc vec2Of(v: PyObject): rl.Vector2 =
 proc vec3Of(v: PyObject): rl.Vector3 =
   rl.Vector3(x: comp(v, 0).float32, y: comp(v, 1).float32, z: comp(v, 2).float32)
 
-proc addImpl(a, b: PyObject): PyObject =
+template vecUnary(a: PyObject, f: untyped): untyped =
   if vecDimOf(a) == 2:
-    makeVecLike(a, rm.add(vec2Of(a), vec2Of(b)))
+    makeVecLike(a, f(vec2Of(a)))
   else:
-    makeVecLike(a, rm.add(vec3Of(a), vec3Of(b)))
+    makeVecLike(a, f(vec3Of(a)))
+
+template vecBinary(a, b, f: untyped): untyped =
+  if vecDimOf(a) == 2:
+    makeVecLike(a, f(vec2Of(a), vec2Of(b)))
+  else:
+    makeVecLike(a, f(vec3Of(a), vec3Of(b)))
+
+template vecScale(a: PyObject, s: float32, f: untyped): untyped =
+  if vecDimOf(a) == 2:
+    makeVecLike(a, f(vec2Of(a), s))
+  else:
+    makeVecLike(a, f(vec3Of(a), s))
+
+template vecFloat2(a, b, f: untyped): untyped =
+  if vecDimOf(a) == 2:
+    f(vec2Of(a), vec2Of(b))
+  else:
+    f(vec3Of(a), vec3Of(b))
+
+template vecFloat1(a: PyObject, f: untyped): float =
+  if vecDimOf(a) == 2:
+    float(f(vec2Of(a)))
+  else:
+    float(f(vec3Of(a)))
+
+proc addImpl(a, b: PyObject): PyObject =
+  vecBinary(a, b, rm.add)
 
 proc subImpl(a, b: PyObject): PyObject =
-  if vecDimOf(a) == 2:
-    makeVecLike(a, rm.subtract(vec2Of(a), vec2Of(b)))
-  else:
-    makeVecLike(a, rm.subtract(vec3Of(a), vec3Of(b)))
+  vecBinary(a, b, rm.subtract)
 
 proc isNumber(o: PyObject): bool =
   pyIsInstance(o, "int") or pyIsInstance(o, "float")
 
 proc mulImpl(a, b: PyObject): PyObject =
   if isNumber(b):
-    let s = b.to(float).float32
-    if vecDimOf(a) == 2:
-      makeVecLike(a, rm.scale(vec2Of(a), s))
-    else:
-      makeVecLike(a, rm.scale(vec3Of(a), s))
-  elif vecDimOf(a) == 2:
-    makeVecLike(a, rm.multiply(vec2Of(a), vec2Of(b)))
+    vecScale(a, b.to(float).float32, rm.scale)
   else:
-    makeVecLike(a, rm.multiply(vec3Of(a), vec3Of(b)))
+    vecBinary(a, b, rm.multiply)
 
 proc divImpl(a, b: PyObject): PyObject =
-  let s = 1.0'f32 / b.to(float).float32
-  if vecDimOf(a) == 2:
-    makeVecLike(a, rm.scale(vec2Of(a), s))
-  else:
-    makeVecLike(a, rm.scale(vec3Of(a), s))
+  vecScale(a, 1.0'f32 / b.to(float).float32, rm.scale)
 
 proc negImpl(a: PyObject): PyObject =
-  if vecDimOf(a) == 2:
-    makeVecLike(a, rm.negate(vec2Of(a)))
-  else:
-    makeVecLike(a, rm.negate(vec3Of(a)))
+  vecUnary(a, rm.negate)
 
 proc eqImpl(a, b: PyObject): bool =
   let d = vecDimOf(a)
@@ -124,28 +141,16 @@ proc eqImpl(a, b: PyObject): bool =
     rm.equals(vec3Of(a), vec3Of(b)) != 0
 
 proc lengthSqImpl(v: PyObject): float =
-  if vecDimOf(v) == 2:
-    float(rm.lengthSqr(vec2Of(v)))
-  else:
-    float(rm.lengthSqr(vec3Of(v)))
+  vecFloat1(v, rm.lengthSqr)
 
 proc lengthImpl(v: PyObject): float =
-  if vecDimOf(v) == 2:
-    float(rm.length(vec2Of(v)))
-  else:
-    float(rm.length(vec3Of(v)))
+  vecFloat1(v, rm.length)
 
 proc distanceImpl(a, b: PyObject): float =
-  if vecDimOf(a) == 2:
-    float(rm.distance(vec2Of(a), vec2Of(b)))
-  else:
-    float(rm.distance(vec3Of(a), vec3Of(b)))
+  vecFloat2(a, b, rm.distance).float
 
 proc normalizedImpl(v: PyObject): PyObject =
-  if vecDimOf(v) == 2:
-    makeVecLike(v, rm.normalize(vec2Of(v)))
-  else:
-    makeVecLike(v, rm.normalize(vec3Of(v)))
+  vecUnary(v, rm.normalize)
 
 proc toTupleImpl(v: PyObject): PyObject =
   var items: seq[PyObject]
@@ -154,7 +159,7 @@ proc toTupleImpl(v: PyObject): PyObject =
   newPyTuple(items)
 
 proc iterImpl(v: PyObject): PyObject =
-  callObject(getAttr(pyBuiltinsModule(), "iter"), toTupleImpl(v))
+  takePy(pyl.pyLib.PyObject_GetIter(rawPy(toTupleImpl(v))))
 
 proc closestImpl(v, others: PyObject): PyObject =
   var best: PyObject
