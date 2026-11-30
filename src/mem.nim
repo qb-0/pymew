@@ -73,6 +73,15 @@ proc codeOf*(o: PyObject): int =
 proc isValueObj*(o: PyObject): bool =
   hasAttr(o, "_is_value")
 
+proc isStructCode(code: int): bool {.inline.} =
+  code < 0 or code == ord(tcStruct)
+
+proc descSize(o: PyObject): int {.inline.} =
+  getAttr(o, "_size").to(int)
+
+proc optValue(o: PyObject): PyObject =
+  tryGetAttr(o, "value")
+
 proc fieldList(cls: PyObject): PyObject =
   result = getAttr(cls, "_fields")
 
@@ -113,18 +122,18 @@ proc clip(s: string, limit: int): string =
 
 proc typeLabel(desc: PyObject): string =
   let code = codeOf(desc)
-  if code < 0 or code == ord(tcStruct):
+  if isStructCode(code):
     if pyIsType(desc):
       return structName(desc)
     return structName(getAttr(desc, "__class__"))
   let tc = TypeCode(code)
   case tc
   of tcString:
-    "string(" & $getAttr(desc, "_size").to(int) & ")"
+    "string(" & $descSize(desc) & ")"
   of tcWString:
-    "wstring(" & $(getAttr(desc, "_size").to(int) div 2) & ")"
+    "wstring(" & $(descSize(desc) div 2) & ")"
   of tcBytes:
-    "bytes(" & $getAttr(desc, "_size").to(int) & ")"
+    "bytes(" & $descSize(desc) & ")"
   of tcFString:
     "fstring(" & $getAttr(desc, "_char_size").to(int) & ")"
   of tcArray:
@@ -134,7 +143,7 @@ proc typeLabel(desc: PyObject): string =
 
 proc valueRepr(v: PyObject): string =
   if codeOf(v) >= 0:
-    let inner = tryGetAttr(v, "value")
+    let inner = optValue(v)
     if not inner.isNil:
       return pyRepr(inner)
   pyRepr(v)
@@ -251,7 +260,7 @@ proc isStructClass(o: PyObject): bool =
   if not pyIsType(o):
     return false
   let c = codeOf(o)
-  c == ord(tcStruct) or c < 0
+  isStructCode(c)
 
 proc fieldOffset(cls: PyObject, path: string): int =
   var parts = path.split('.')
@@ -308,21 +317,17 @@ proc structSizeImpl(self, args, kwargs: PPyObject): PPyObject {.cdecl.} =
   pyWrap:
     let cls = argAt(args, 0)
     ensureStructInfo(cls)
-    nimValueToPy(getAttr(cls, "_size").to(int))
+    nimValueToPy(descSize(cls))
 
 proc sizeOfDesc*(o: PyObject): int =
   let code = codeOf(o)
-  if code < 0:
+  if isStructCode(code):
     ensureStructInfo(o)
-    return getAttr(o, "_size").to(int)
+    return descSize(o)
   let tc = TypeCode(code)
   if tc in {tcString, tcWString, tcBytes, tcFString, tcArray}:
-    result = getAttr(o, "_size").to(int)
-  elif tc == tcStruct:
-    ensureStructInfo(o)
-    result = getAttr(o, "_size").to(int)
-  else:
-    result = ScalarSizes[tc]
+    return descSize(o)
+  ScalarSizes[tc]
 
 proc usesPointers(o: PyObject): bool =
   let code = codeOf(o)
@@ -333,7 +338,7 @@ proc usesPointers(o: PyObject): bool =
     if not cached.isNil:
       return cached.to(bool)
     return usesPointers(getAttr(o, "_elem"))
-  if code < 0 or code == ord(tcStruct):
+  if isStructCode(code):
     ensureStructInfo(o)
     let known = tryGetAttr(o, "_has_ptr")
     if not known.isNil:
@@ -349,10 +354,10 @@ proc arrayStride(desc: PyObject, elemSize: int): int =
 
 proc sizeForRead(o: PyObject, ptrSize: int): int =
   let code = codeOf(o)
-  if code < 0 or code == ord(tcStruct):
+  if isStructCode(code):
     ensureStructInfo(o)
     if ptrSize == 8:
-      return getAttr(o, "_size").to(int)
+      return descSize(o)
     let cached = tryGetAttr(o, "_size32")
     if not cached.isNil:
       return cached.to(int)
@@ -376,7 +381,7 @@ proc sizeForRead(o: PyObject, ptrSize: int): int =
   of tcFString:
     result = ptrSize + 8
   of tcString, tcWString, tcBytes:
-    result = getAttr(o, "_size").to(int)
+    result = descSize(o)
   else:
     result = sizeOfDesc(o)
 
@@ -549,13 +554,7 @@ proc decodeAtCode*(
   ptrSize: int = 8,
   p: Process = nil
 ): PPyObject =
-  if code < 0:
-    let s = decodeStruct(ftype, buf, off, address, addressKnown, ptrSize, p)
-    if s.isNil:
-      return nil
-    result = nimValueToPy(s)
-    return
-  let tc = TypeCode(code)
+  let tc = if code < 0: tcStruct else: TypeCode(code)
   case tc
   of tcStruct:
     let s = decodeStruct(ftype, buf, off, address, addressKnown, ptrSize, p)
@@ -565,19 +564,19 @@ proc decodeAtCode*(
   of tcArray:
     result = decodeArray(ftype, buf, off, address, addressKnown, ptrSize, p)
   of tcString:
-    let size = getAttr(ftype, "_size").to(int)
+    let size = descSize(ftype)
     var n = 0
     while n < size and buf[off + n] != 0:
       inc n
     result = decodeUtf8(buf, off, n)
   of tcWString:
-    let size = getAttr(ftype, "_size").to(int)
+    let size = descSize(ftype)
     var n = 0
     while n + 1 < size and (buf[off + n] != 0 or buf[off + n + 1] != 0):
       n += 2
     result = decodeWide(buf, off, n, 2)
   of tcBytes:
-    let size = getAttr(ftype, "_size").to(int)
+    let size = descSize(ftype)
     result = pyl.pyLib.PyBytes_FromStringAndSize(if size > 0: cast[ptr char](unsafeAddr buf[off]) else: nil, size)
   of tcFString:
     if p.isNil:
@@ -728,7 +727,7 @@ proc buildStructClass() =
 
 proc defaultFor(ftype: PyObject): PPyObject =
   let code = codeOf(ftype)
-  if code < 0:
+  if isStructCode(code):
     return nimValueToPy(callObject(ftype))
   let tc = TypeCode(code)
   case tc
@@ -899,19 +898,19 @@ proc encodeScalar(code: TypeCode, value: PyObject, buf: var seq[byte], off: int,
     put(buf, off + 8, float32(vecComponent(value, "z", 2)))
   of tcString:
     let
-      size = getAttr(value, "_size").to(int)
+      size = descSize(value)
       s = getAttr(value, "value").to(string)
     for i in 0 ..< size:
       buf[off + i] = if i < s.len: byte(s[i]) else: 0'u8
   of tcWString:
     let
-      size = getAttr(value, "_size").to(int)
+      size = descSize(value)
       bytes = fixedWide(getAttr(value, "value").to(string), size, 2)
     for i in 0 ..< size:
       buf[off + i] = bytes[i]
   of tcBytes:
     let
-      size = getAttr(value, "_size").to(int)
+      size = descSize(value)
       b = getAttr(value, "value").to(seq[byte])
     for i in 0 ..< size:
       buf[off + i] = if i < b.len: b[i] else: 0'u8
@@ -964,7 +963,7 @@ proc encodeFString(self: Process, desc: PyObject, value: PyObject, buf: var seq[
     dataPtr = rd[uint64](buf, off)
   let
     maxCount = int(rd[int32](buf, off + ptrSize + 4))
-    v = tryGetAttr(value, "value")
+    v = optValue(value)
     s = if v.isNil: value.to(string) else: v.to(string)
   var units: seq[uint32]
   if charSize == 4:
@@ -994,10 +993,7 @@ proc encodeAtCode*(
   ptrSize: int = 8,
   p: Process = nil
 ) =
-  if code < 0:
-    encodeStruct(value, buf, off, ptrSize, p)
-    return
-  let tc = TypeCode(code)
+  let tc = if code < 0: tcStruct else: TypeCode(code)
   case tc
   of tcStruct: encodeStruct(value, buf, off, ptrSize, p)
   of tcArray:
@@ -1009,23 +1005,22 @@ proc encodeAtCode*(
     encodeArray(elem, count, stride, value, buf, off, ptrSize, p)
   of tcString:
     let
-      size = getAttr(ftype, "_size").to(int)
-      v = tryGetAttr(value, "value")
+      size = descSize(ftype)
+      v = optValue(value)
       s = if v.isNil: value.to(string) else: v.to(string)
     for i in 0 ..< size:
       buf[off + i] = if i < s.len: byte(s[i]) else: 0'u8
   of tcWString:
     let
-      size = getAttr(ftype, "_size").to(int)
-      v = tryGetAttr(value, "value")
-      s = if v.isNil: value.to(string) else: v.to(string)
-      bytes = fixedWide(s, size, 2)
+      size = descSize(ftype)
+      v = optValue(value)
+      bytes = fixedWide(if v.isNil: value.to(string) else: v.to(string), size, 2)
     for i in 0 ..< size:
       buf[off + i] = bytes[i]
   of tcBytes:
     let
-      size = getAttr(ftype, "_size").to(int)
-      v = tryGetAttr(value, "value")
+      size = descSize(ftype)
+      v = optValue(value)
       b = if v.isNil: value.to(seq[byte]) else: v.to(seq[byte])
     for i in 0 ..< size:
       buf[off + i] = if i < b.len: b[i] else: 0'u8
@@ -1259,7 +1254,7 @@ proc processWrite*(self: Process, address: uint64, valueObj: PyObject): PPyObjec
           8
     let written = case tc
     of tcString, tcWString, tcBytes:
-      var buf = newSeq[byte](getAttr(valueObj, "_size").to(int))
+      var buf = newSeq[byte](descSize(valueObj))
       encodeScalar(tc, valueObj, buf, 0, ptrSize)
       self.writeBuf(address, buf)
     of tcArray:
@@ -1276,7 +1271,7 @@ proc processWrite*(self: Process, address: uint64, valueObj: PyObject): PPyObjec
       self.writeBuf(address, buf)
     of tcVec2, tcVec3:
       var buf = newSeq[byte](ScalarSizes[tc])
-      let v = tryGetAttr(valueObj, "value")
+      let v = optValue(valueObj)
       encodeScalar(tc, if v.isNil: valueObj else: v, buf, 0, ptrSize)
       self.writeBuf(address, buf)
     else:

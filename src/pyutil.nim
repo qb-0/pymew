@@ -1,4 +1,4 @@
-import std/[dynlib, editdistance, math, strutils]
+import std/[dynlib, editdistance, math, strutils, tables]
 import macros
 import nimpy
 import nimpy/[py_types, py_utils, py_lib as pyl]
@@ -82,8 +82,20 @@ proc newPyListTaking*(items: openArray[PPyObject]): PyObject =
 proc pyIsType*(o: PyObject): bool =
   o.getAttr("__class__") == pyBuiltinsModule().getAttr("type")
 
+var builtinTypeCache: Table[string, PyObject]
+var isinstanceFn: PyObject
+
+proc builtinType(name: string): PyObject =
+  let cached = builtinTypeCache.getOrDefault(name)
+  if not cached.isNil:
+    return cached
+  result = getAttr(pyBuiltinsModule(), name)
+  builtinTypeCache[name] = result
+
 proc pyIsInstance*(o: PyObject, name: string): bool =
-  callObject(getAttr(pyBuiltinsModule(), "isinstance"), o, getAttr(pyBuiltinsModule(), name)).to(bool)
+  if isinstanceFn.isNil:
+    isinstanceFn = getAttr(pyBuiltinsModule(), "isinstance")
+  callObject(isinstanceFn, o, builtinType(name)).to(bool)
 
 proc hasAttr*(o: PyObject, name: string): bool =
   let v = pyl.pyLib.PyObject_GetAttrString(rawPy(o), cstring(name))
