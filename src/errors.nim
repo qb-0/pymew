@@ -1,3 +1,5 @@
+import std/tables
+
 import nimpy
 import nimpy/py_lib as pyl
 
@@ -27,6 +29,7 @@ var
   hotkeyErrorClass*: PyObject
   overlayErrorClass*: PyObject
   windowNotFoundClass*: PyObject
+  errorClassesByName: Table[string, PyObject]
 
 proc initErrorClasses*() =
   if errorClass.isNil:
@@ -49,6 +52,19 @@ proc initErrorClasses*() =
     hotkeyErrorClass = newClass("HotkeyError", errorClass, pyDict())
     overlayErrorClass = newClass("OverlayError", errorClass, pyDict())
     windowNotFoundClass = newClass("WindowNotFound", errorClass, pyDict())
+    errorClassesByName = {
+      "PmProcessNotFound": processNotFoundClass,
+      "PmModuleNotFound": moduleNotFoundClass,
+      "PmPermissionDenied": permissionDeniedClass,
+      "PmAccessError": accessErrorClass,
+      "PmUnsupported": unsupportedClass,
+      "PmHotkeyError": hotkeyErrorClass,
+      "PmOverlayError": overlayErrorClass,
+      "PmWindowNotFound": windowNotFoundClass,
+      "OsUnsupported": unsupportedClass,
+      "LibraryError": unsupportedClass,
+      "OsFailure": accessErrorClass,
+    }.toTable()
 
 proc setPyErr*(cls: PyObject, msg: string) =
   let target = if cls.isNil: getAttr(pyBuiltinsModule(), "Exception") else: cls
@@ -67,36 +83,12 @@ proc setAttributeError*(msg: string) =
   pyl.pyLib.PyErr_SetString(rawPy(cls), cstring(msg))
 
 proc setPyErrFor*(e: ref CatchableError) =
-  if e of PmProcessNotFound:
-    setPyErr(processNotFoundClass, e.msg)
-  elif e of PmModuleNotFound:
-    setPyErr(moduleNotFoundClass, e.msg)
-  elif e of PmPermissionDenied:
-    setPyErr(permissionDeniedClass, e.msg)
-  elif e of PmAccessError:
-    setPyErr(accessErrorClass, e.msg)
-  elif e of PmUnsupported:
-    setPyErr(unsupportedClass, e.msg)
-  elif e of PmBadType:
+  if e of PmBadType:
     setTypeError(e.msg)
-  elif e of PmValueError:
+  elif e of PmValueError or e of ValueError:
     setValueError(e.msg)
-  elif e of PmHotkeyError:
-    setPyErr(hotkeyErrorClass, e.msg)
-  elif e of PmOverlayError:
-    setPyErr(overlayErrorClass, e.msg)
-  elif e of PmWindowNotFound:
-    setPyErr(windowNotFoundClass, e.msg)
-  elif e of ValueError:
-    setValueError(e.msg)
-  elif e of OsUnsupported:
-    setPyErr(unsupportedClass, e.msg)
-  elif e of LibraryError:
-    setPyErr(unsupportedClass, e.msg)
-  elif e of OsFailure:
-    setPyErr(accessErrorClass, e.msg)
   else:
-    setPyErr(errorClass, e.msg)
+    setPyErr(errorClassesByName.getOrDefault($e.name, errorClass), e.msg)
 
 template pyWrap*(body: untyped) =
   try:
