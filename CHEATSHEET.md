@@ -102,6 +102,7 @@ p.write(address, pl)                                   # -> int
 pl.address(field="")                                   # -> int
 Player.offset(field)                                   # -> int
 Player.size()                                          # -> int
+pl.update(p)                                           # -> Player
 Player(health=100, pos=pm.vec3(1, 2, 3))               # -> Player
 
 class Loadout(pm.mem.Struct):

@@ -302,6 +302,29 @@ proc structAddressImpl(self, args, kwargs: PPyObject): PPyObject {.cdecl.} =
       address += uint64(fieldOffset(getAttr(inst, "__class__"), path.to(string)))
     nimValueToPy(address)
 
+proc structUpdateImpl(self, args, kwargs: PPyObject): PPyObject {.cdecl.} =
+  pyWrap:
+    let
+      inst = argAt(args, 0)
+      mem = argAt(args, 1)
+      base = tryGetAttr(inst, "_address")
+    if base.isNil:
+      raise newException(PmValueError, "struct instance has no address; it was not read from memory")
+    if mem.isNil or isNone(mem):
+      raise newException(PmBadType, "update() expects a memory/process object")
+    let
+      cls = getAttr(inst, "__class__")
+      address = base.to(uint64)
+    ensureStructInfo(cls)
+    let fresh = callMethod(mem, "read", address, cls)
+    let d = rawPy(objDict(inst))
+    for f in fields(cls):
+      let v = tryGetAttr(fresh, asPy(f.name).to(string))
+      if v.isNil:
+        raise newException(PmValueError, "update() could not decode struct field")
+      dictSet(d, f.name, rawPy(v))
+    inst
+
 proc structOffsetImpl(self, args, kwargs: PPyObject): PPyObject {.cdecl.} =
   pyWrap:
     let cls = argAt(args, 0)
@@ -721,6 +744,7 @@ proc buildStructClass() =
   d["__init__"] = rawKwFunc("__init__", initIgnore)
   bindClassMethod(d, "at", proc(a, b: PyObject): PyObject = structAtImpl(a, b))
   bindKwMethod(d, "address", structAddressImpl)
+  bindKwMethod(d, "update", structUpdateImpl)
   bindKwClassMethod(d, "offset", structOffsetImpl)
   bindKwClassMethod(d, "size", structSizeImpl)
   bindMethod(d, "__repr__", proc(a: PyObject): string = structReprImpl(a))
