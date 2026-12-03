@@ -1,5 +1,6 @@
 import std/[strutils, sequtils, algorithm, os, dynlib, times]
 from std/unicode import runes
+from system/ansi_c import c_memchr
 import nimpy
 import nimpy/[py_types, py_utils, py_lib as pyl]
 
@@ -1334,6 +1335,19 @@ proc processResolveRip*(
     let target = int64(address) + int64(size) + int64(disp)
     uint64(target)
 
+type
+  WordCheck = object
+    off: int
+    value: uint64
+    mask: uint64
+
+  CompiledPattern = object
+    bytes: seq[PatternByte]
+    words: seq[WordCheck]
+    fullBytes: seq[byte]
+    fullPos: seq[int]
+    fullSlot: array[256, int]
+
 proc parsePattern*(pattern: string): seq[PatternByte] =
   for tok in pattern.splitWhitespace():
     if tok == "?" or tok == "??":
@@ -1360,19 +1374,147 @@ proc parsePattern*(pattern: string): seq[PatternByte] =
   if result.len == 0:
     raise newException(PmValueError, "empty pattern")
 
-proc findPattern*(buf: openArray[byte], pat: seq[PatternByte]): seq[int] =
-  if pat.len == 0 or buf.len < pat.len:
-    return
-  for i in 0 .. buf.len - pat.len:
-    var ok = true
-    for j in 0 ..< pat.len:
-      if (buf[i + j] and pat[j].mask) != pat[j].value:
-        ok = false
-        break
-    if ok:
-      result.add i
+proc compilePattern(pattern: string): CompiledPattern =
+  let bytes = parsePattern(pattern)
+  result.bytes = bytes
+  for i in 0 ..< 256:
+    result.fullSlot[i] = -1
 
-proc scanAddressRange*(self: Process, pat: seq[PatternByte], start, stop: uint64, maxResults: int = 0): seq[uint64] =
+  var off = 0
+  while off + 8 <= bytes.len:
+    var value, mask: uint64
+    for k in 0 .. 7:
+      let p = bytes[off + k]
+      value = value or (uint64(p.value) shl (8 * k))
+      mask = mask or (uint64(p.mask) shl (8 * k))
+    result.words.add WordCheck(off: off, value: value, mask: mask)
+    off += 8
+
+  if off < bytes.len:
+    let start = max(0, bytes.len - 8)
+    var value, mask: uint64
+    for k in 0 .. 7:
+      let idx = start + k
+      if idx < bytes.len:
+        let p = bytes[idx]
+        value = value or (uint64(p.value) shl (8 * k))
+        mask = mask or (uint64(p.mask) shl (8 * k))
+    result.words.add WordCheck(off: start, value: value, mask: mask)
+
+  for i, p in bytes:
+    if p.mask == 0xFF and result.fullSlot[p.value.int] < 0:
+      result.fullSlot[p.value.int] = result.fullBytes.len
+      result.fullBytes.add p.value
+      result.fullPos.add i
+
+proc verifyPattern(buf: openArray[byte], i: int, pat: CompiledPattern): bool {.inline.} =
+  if buf.len - i >= 8:
+    for w in pat.words:
+      var v: uint64
+      copyMem(addr v, unsafeAddr buf[i + w.off], 8)
+      if (v and w.mask) != w.value:
+        return false
+    true
+  else:
+    for j, p in pat.bytes:
+      if (buf[i + j] and p.mask) != p.value:
+        return false
+    true
+
+proc addMatch(hits: var seq[uint64], baseAddress: uint64, i, maxResults: int): bool {.inline.} =
+  hits.add baseAddress + uint64(i)
+  maxResults > 0 and hits.len >= maxResults
+
+proc scanDirectInto(
+  buf: openArray[byte],
+  pat: CompiledPattern,
+  hits: var seq[uint64],
+  baseAddress: uint64,
+  stop, maxResults: int
+) =
+  for i in 0 .. stop:
+    if verifyPattern(buf, i, pat):
+      if addMatch(hits, baseAddress, i, maxResults):
+        return
+
+proc chooseAnchor(pat: CompiledPattern, buf: openArray[byte]): int =
+  if pat.fullBytes.len == 0:
+    return -1
+
+  var
+    counts = newSeq[int](pat.fullBytes.len)
+    sampled = 0
+
+  const sampleSize = 16384
+  let window = min(buf.len, sampleSize div 3)
+  if window > 0:
+    var starts: seq[int]
+    starts.add 0
+    if buf.len > window:
+      let mid = (buf.len - window) div 2
+      if mid > 0:
+        starts.add mid
+      let tail = buf.len - window
+      if tail > mid:
+        starts.add tail
+    for st in starts:
+      for i in st ..< st + window:
+        let k = pat.fullSlot[buf[i].int]
+        if k >= 0:
+          counts[k].inc
+        inc sampled
+
+  if sampled == 0:
+    return -1
+
+  var best = 0
+  for k in 1 ..< counts.len:
+    if counts[k] < counts[best]:
+      best = k
+  if counts[best] * 8 >= sampled:
+    return -1
+  best
+
+proc findPatternInto(
+  buf: openArray[byte],
+  pat: CompiledPattern,
+  hits: var seq[uint64],
+  baseAddress: uint64,
+  validLen: int,
+  maxResults: int
+) =
+  let
+    patternLen = pat.bytes.len
+    last = buf.len - patternLen
+  if patternLen == 0 or last < 0 or validLen <= 0:
+    return
+  let stop = min(last, validLen - 1)
+
+  let anchor = chooseAnchor(pat, buf)
+  if anchor < 0:
+    scanDirectInto(buf, pat, hits, baseAddress, stop, maxResults)
+    return
+
+  let
+    anchorByte = pat.fullBytes[anchor]
+    anchorPos = pat.fullPos[anchor]
+    base = cast[uint](unsafeAddr buf[0])
+  var search = 0
+  let searchEnd = stop + anchorPos
+  while search <= searchEnd:
+    let hit = c_memchr(unsafeAddr buf[search], cint(anchorByte), csize_t(buf.len - search))
+    if hit.isNil:
+      break
+    let idx = int(cast[uint](hit) - base)
+    let cand = idx - anchorPos
+    if cand >= 0 and cand <= stop and verifyPattern(buf, cand, pat):
+      if addMatch(hits, baseAddress, cand, maxResults):
+        return
+    search = idx + 1
+
+proc scanAddressRange(self: Process, pat: CompiledPattern, start, stop: uint64, maxResults: int = 0): seq[uint64] =
+  if pat.bytes.len == 0 or stop <= start:
+    return
   refreshRegions(self)
   for r in self.regionsCache:
     if r.`end` <= start or r.start >= stop:
@@ -1385,7 +1527,7 @@ proc scanAddressRange*(self: Process, pat: seq[PatternByte], start, stop: uint64
     if hi <= lo:
       continue
     const chunk = 1 shl 20
-    let overlap = if pat.len > 1: pat.len - 1 else: 0
+    let overlap = if pat.bytes.len > 1: pat.bytes.len - 1 else: 0
     var pos = lo
     while pos < hi:
       let
@@ -1395,11 +1537,9 @@ proc scanAddressRange*(self: Process, pat: seq[PatternByte], start, stop: uint64
             self.readBuf(pos, int(span + got))
           except PmAccessError:
             break
-      for off in findPattern(buf, pat):
-        if uint64(off) < span:
-          result.add pos + uint64(off)
-          if maxResults > 0 and result.len >= maxResults:
-            return
+      findPatternInto(buf, pat, result, pos, int(span), maxResults)
+      if maxResults > 0 and result.len >= maxResults:
+        return
       pos += span
 
 proc processScan*(
@@ -1412,7 +1552,7 @@ proc processScan*(
     ensureTypes()
     checkOpen(self)
     let
-      pat = parsePattern(pattern)
+      pat = compilePattern(pattern)
       m = if module.len > 0: self.findModule(module) else: self.mainModule()
       start = m.base
       stop = m.`end`
@@ -1435,7 +1575,7 @@ proc processScanRange*(self: Process, pattern: string, start, stop: uint64): PPy
     checkOpen(self)
     if stop < start:
       raise newException(PmValueError, "scan_range() stop must not be smaller than start")
-    let hits = scanAddressRange(self, parsePattern(pattern), start, stop)
+    let hits = scanAddressRange(self, compilePattern(pattern), start, stop)
     var items: seq[PPyObject]
     for h in hits:
       items.add nimValueToPy(h)
@@ -1444,10 +1584,12 @@ proc processScanRange*(self: Process, pattern: string, start, stop: uint64): PPy
 proc memScanBytes*(pattern: string, data: PyObject): PPyObject {.exportpy: "_memScanBytes".} =
   pyWrap:
     let
-      pat = parsePattern(pattern)
+      pat = compilePattern(pattern)
       buf = data.to(seq[byte])
-    var items: seq[PPyObject]
-    for off in findPattern(buf, pat):
+    var offsets: seq[uint64]
+    findPatternInto(buf, pat, offsets, 0, buf.len, 0)
+    var items = newSeqOfCap[PPyObject](offsets.len)
+    for off in offsets:
       items.add nimValueToPy(off)
     newPyListTaking(items)
 
