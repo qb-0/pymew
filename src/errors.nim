@@ -4,7 +4,6 @@ import nimpy
 import nimpy/py_lib as pyl
 
 import pyutil
-import platform/common
 
 type
   PmError* = object of CatchableError
